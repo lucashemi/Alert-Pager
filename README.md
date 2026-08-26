@@ -1,98 +1,255 @@
-<p align="center">
-  <a href="http://nestjs.com/" target="blank"><img src="https://nestjs.com/img/logo-small.svg" width="120" alt="Nest Logo" /></a>
-</p>
+# Alert Pager
 
-[circleci-image]: https://img.shields.io/circleci/build/github/nestjs/nest/master?token=abc123def456
-[circleci-url]: https://circleci.com/gh/nestjs/nest
+Domain model and unit tests for the **Pager Service** of an in-house alert notification system.
+The exercise statement is kept verbatim in [`ORIGINAL-README.md`](ORIGINAL-README.md).
 
-  <p align="center">A progressive <a href="http://nodejs.org" target="_blank">Node.js</a> framework for building efficient and scalable server-side applications.</p>
-    <p align="center">
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/v/@nestjs/core.svg" alt="NPM Version" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/l/@nestjs/core.svg" alt="Package License" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/dm/@nestjs/common.svg" alt="NPM Downloads" /></a>
-<a href="https://circleci.com/gh/nestjs/nest" target="_blank"><img src="https://img.shields.io/circleci/build/github/nestjs/nest/master" alt="CircleCI" /></a>
-<a href="https://discord.gg/G7Qnnhy" target="_blank"><img src="https://img.shields.io/badge/discord-online-brightgreen.svg" alt="Discord"/></a>
-<a href="https://opencollective.com/nest#backer" target="_blank"><img src="https://opencollective.com/nest/backers/badge.svg" alt="Backers on Open Collective" /></a>
-<a href="https://opencollective.com/nest#sponsor" target="_blank"><img src="https://opencollective.com/nest/sponsors/badge.svg" alt="Sponsors on Open Collective" /></a>
-  <a href="https://paypal.me/kamilmysliwiec" target="_blank"><img src="https://img.shields.io/badge/Donate-PayPal-ff3f59.svg" alt="Donate us"/></a>
-    <a href="https://opencollective.com/nest#sponsor"  target="_blank"><img src="https://img.shields.io/badge/Support%20us-Open%20Collective-41B883.svg" alt="Support us"></a>
-  <a href="https://twitter.com/nestframework" target="_blank"><img src="https://img.shields.io/twitter/follow/nestframework.svg?style=social&label=Follow" alt="Follow us on Twitter"></a>
-</p>
-  <!--[![Backers on Open Collective](https://opencollective.com/nest/backers/badge.svg)](https://opencollective.com/nest#backer)
-  [![Sponsors on Open Collective](https://opencollective.com/nest/sponsors/badge.svg)](https://opencollective.com/nest#sponsor)-->
+A monitored service fails and sends an alert. The pager opens an **incident**, notifies every target in the
+first level of that service's escalation policy, and sets a 15-minute acknowledgement timer. If nobody
+acknowledges before that timer fires, it escalates to the next level and sets another. An acknowledgement, or
+a *service healthy* event from the console, ends the escalation.
 
-## Description
+![Architecture of the alerting system](architecture-diagram.png)
 
-[Nest](https://github.com/nestjs/nest) framework TypeScript starter repository.
+Per the exercise, **only the domain is implemented**. The interfaces between the domain and the outside world
+are defined as ports; **no adapters are written**. There is no database, no queue, no HTTP layer and no
+framework here — plain TypeScript classes and Jest, nothing else.
 
-## Project setup
+---
+
+## Running the tests
 
 ```bash
-$ npm install
+npm install
+npm test
 ```
 
-## Compile and run the project
+```text
+Test Suites: 4 passed, 4 total
+Tests:       41 passed, 41 total
+Snapshots:   0 total
+Time:        1.001 s
+Ran all test suites.
+```
 
 ```bash
-# development
-$ npm run start
-
-# watch mode
-$ npm run start:dev
-
-# production mode
-$ npm run start:prod
+npm run test:cov        # coverage report -> ./coverage   (100% statements and branches)
+npx jest -t "Use Case 3" # a single scenario by name
+npm run lint            # eslint, type-checked rules
+npx tsc --noEmit        # typecheck (strict)
 ```
 
-## Run tests
+There is nothing else to install and nothing to boot: `npm test` is the whole story.
 
-```bash
-# unit tests
-$ npm run test
+| Suite | Tests | What it covers |
+| --- | ---: | --- |
+| `pager.service.spec.ts` | 5 | The five scenarios the exercise specifies, one `describe` each |
+| `pager.service.edge-cases.spec.ts` | 17 | Last-level escalation, stale and replayed timeouts, repeated events, concurrency, misconfiguration |
+| `incident.spec.ts` | 13 | The aggregate's state machine and its invariants |
+| `escalation-policy.spec.ts` | 6 | Level lookup on an out-of-order policy with gaps |
 
-# e2e tests
-$ npm run test:e2e
+---
 
-# test coverage
-$ npm run test:cov
+## Design
+
+```text
+src/domain/        entities, ports, errors — plain TypeScript, no framework, no outward imports
+src/application/   PagerService (the single use-case orchestrator) + in-memory fakes for tests
+                   infrastructure/ and presentation/ are deliberately absent
 ```
 
-## Deployment
+Dependencies point one way only: application → domain. The domain imports nothing from outside itself, which
+is what lets the whole model be exercised with plain objects.
 
-When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
+### Incident is the aggregate root
 
-If you are looking for a cloud-based platform to deploy your NestJS application, check out [Mau](https://mau.nestjs.com), our official platform for deploying NestJS applications on AWS. Mau makes deployment straightforward and fast, requiring just a few simple steps:
+Everything interesting is a transition on one aggregate:
 
-```bash
-$ npm install -g @nestjs/mau
-$ mau deploy
+```text
+                  alert
+                    │
+                    ▼
+  ┌────────────► ACTIVE ──────── acknowledge ──────► ACKNOWLEDGED
+  │                │                                      │
+  │            timeout at                                 │
+  └─── level n ────┤                                      │
+    (escalate)     │                                      │
+                   └──── healthy ──► RESOLVED ◄─── healthy ┘
 ```
 
-With Mau, you can deploy your application in just a few clicks, allowing you to focus on building features rather than managing infrastructure.
+`Incident` owns these transitions rather than exposing its fields to the service: `escalateTo`, `acknowledge`,
+`resolve`, guarded by `isActive` / `isResolved` / `matchesTimeout`. Every transition increments `version`.
 
-## Resources
+### Service health is derived, not stored
 
-Check out a few resources that may come in handy when working with NestJS:
+There is no `MonitoredService` entity and no service-status column. A service is **unhealthy exactly while it
+has an open incident**, which is a single query: `incidentRepository.findOpenByServiceId`.
 
-- Visit the [NestJS Documentation](https://docs.nestjs.com) to learn more about the framework.
-- For questions and support, please visit our [Discord channel](https://discord.gg/G7Qnnhy).
-- To dive deeper and get more hands-on experience, check out our official video [courses](https://courses.nestjs.com/).
-- Deploy your application to AWS with the help of [NestJS Mau](https://mau.nestjs.com) in just a few clicks.
-- Visualize your application graph and interact with the NestJS application in real-time using [NestJS Devtools](https://devtools.nestjs.com).
-- Need help with your project (part-time to full-time)? Check out our official [enterprise support](https://enterprise.nestjs.com).
-- To stay in the loop and get updates, follow us on [X](https://x.com/nestframework) and [LinkedIn](https://linkedin.com/company/nestjs).
-- Looking for a job, or have a job to offer? Check out our official [Jobs board](https://jobs.nestjs.com).
+Storing the status separately would create a second source of truth that can drift from the incident table,
+and keeping the two in step would need a transaction around every transition for no gain. The exercise talks
+about a service "becoming Unhealthy"; that is an observation about the incident, not a fact to persist.
 
-## Support
+**Open means `ACTIVE` or `ACKNOWLEDGED`.** Acknowledged is not resolved — a human has taken the page but the
+service is still down. Two consequences fall out of that, and both are tested:
 
-Nest is an MIT-licensed open source project. It can grow thanks to the sponsors and support by the amazing backers. If you'd like to join them, please [read more here](https://docs.nestjs.com/support).
+- an alert arriving while an incident is merely acknowledged must not open a second one;
+- a healthy event must still close an incident that was already acknowledged.
 
-## Stay in touch
+### `version` does double duty
 
-- Author - [Kamil Myśliwiec](https://twitter.com/kammysliwiec)
-- Website - [https://nestjs.com](https://nestjs.com/)
-- Twitter - [@nestframework](https://twitter.com/nestframework)
+`AcknowledgementTimeout` carries `incidentId`, `alertId`, `level` and `version` — the state the incident was
+in when the timer was set. `Incident.matchesTimeout` accepts it only if the incident is *still* `ACTIVE` at
+*that* level and *that* version. Since every transition bumps the version, this one predicate handles:
 
-## License
+- **acknowledgement and healthy events**, which cancel a pending escalation without anyone cancelling the
+  external timer — the timer still fires, and the incident simply no longer recognises it;
+- **at-least-once delivery**, where the same timeout is delivered twice and the second copy is stale;
+- **optimistic locking**, since the same field is the write token the database compares on update.
 
-Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
+Not cancelling timers is deliberate. Cancellation is a second distributed operation that can fail on its own,
+and a timer that fires into a state that no longer matches is harmless. Rejecting on arrival is strictly
+simpler than keeping an external scheduler in sync.
+
+### Escalation policies
+
+An `EscalationPolicy` holds `PolicyLevel`s addressed by their `order`, never by array position, and the orders
+need not be contiguous — `getLevel`, `getNextLevel` and `hasNextLevel` all sort. At the last level a timeout
+notifies nobody and schedules nothing; the incident stays `ACTIVE`, waiting for a human.
+
+A `Target` is a discriminated union rather than a class hierarchy:
+
+```ts
+type Target =
+  | { id: string; type: 'EMAIL'; email: string }
+  | { id: string; type: 'SMS'; phoneNumber: string };
+```
+
+The domain never inspects `type`. It hands whole targets to `NotificationPort` and lets the adapter dispatch,
+so adding a third channel (push, Slack) touches the union and one adapter, and no business logic at all.
+
+---
+
+## Ports
+
+All four live in `src/domain/ports/`. **None of them has an implementation in this repository** beyond the
+in-memory fakes used by the tests, which is what the exercise asks for.
+
+| Port | Responsibility | Would be backed by |
+| --- | --- | --- |
+| `IncidentRepository` | Load and persist incidents | PostgreSQL |
+| `EscalationPolicyRepository` | Read a service's policy | EP Service / PostgreSQL |
+| `NotificationPort` | Deliver a message to one target | SES, SNS, Twilio |
+| `TimerPort` | Schedule an acknowledgement timeout | SQS delay queue, EventBridge Scheduler |
+
+`PagerService` is a plain class taking the four as constructor arguments. It has no decorators and no
+framework annotations, so a Nest module, a Lambda handler or a bare script can all construct it identically.
+
+---
+
+## Concurrency: two alerts at the same time
+
+The exercise calls this out, and answers it: only one notification should be sent.
+
+The guard at the top of `receiveAlert` — "is there already an open incident?" — is **not** sufficient on its
+own, and it is worth being precise about why. Two alerts arriving together both run that query before either
+one writes, both see nothing, and both proceed. No amount of application-level checking fixes this; the
+serialisation point has to be the write.
+
+So the repository rejects the second insert with `DuplicateOpenIncidentError`, and `receiveAlert` treats
+losing that race as a normal outcome — it returns silently, because the winner has already started the one
+notification cycle this service gets. Notifications and the timer are only sent *after* the insert succeeds,
+so the loser sends nothing.
+
+In production that rejection is a database constraint (below). In the tests, `FakeIncidentRepository` plays
+the same role, and the check and the insert are deliberately kept in one synchronous step — an `await`
+between them reopens the exact interleaving the constraint exists to close. The concurrency test was verified
+to fail without the constraint, so it is not asserting a coincidence.
+
+---
+
+## What I expect from the database
+
+Persistence is out of scope, but the model above is only correct if the store provides these guarantees.
+
+**1. At most one open incident per service.** A partial unique index:
+
+```sql
+CREATE UNIQUE INDEX one_open_incident_per_service
+    ON incidents (service_id)
+ WHERE status <> 'RESOLVED';
+```
+
+This is the single most important guarantee. It is what makes BR-07 and BR-11 hold under concurrency instead
+of by luck, and it is why the pager can be scaled horizontally: correctness does not depend on two alerts for
+the same service landing on the same instance.
+
+**2. Optimistic locking on `version`.** Every update is `... WHERE id = ? AND version = ?`, bumping the
+version. A stale writer affects zero rows and is dropped. This prevents the transition races — an escalation
+and an acknowledgement committing on top of each other, or two timeouts escalating twice.
+
+**3. Read-committed isolation is enough.** Given (1) and (2), no phantom or write-skew anomaly is reachable;
+nothing here needs serialisable.
+
+**4. Atomic state change and outbound effects.** The notification and the timer must not be lost once the
+incident is written, and must not be sent if it is not. Writing them to an outbox table in the same
+transaction and having a relay publish them gives that, at the cost of at-least-once delivery — which the
+domain already tolerates, since duplicate deliveries of a timeout or a healthy event are ignored by design.
+
+**5. Alert idempotency.** `alert_id` unique, so a redelivered alert cannot open a second cycle.
+
+The timer store is deliberately *not* the database: `TimerPort` is backed by an external scheduler, and
+nothing ever cancels a scheduled timeout (see `version`, above).
+
+---
+
+## Test strategy
+
+- **The five required scenarios are the spec of record** (`pager.service.spec.ts`), one `describe` per
+  scenario, written in Given/When/Then. They were the starting point and were not edited afterwards.
+- **Fakes, not mocks.** `src/application/fakes/` holds in-memory doubles that *record* what happened —
+  notifications sent, timers scheduled — so assertions are about observable behaviour, not about which methods
+  were called on a mock. Tests survive refactors of `PagerService` that keep its behaviour.
+- **Entities are tested directly too.** `PagerService` guards every call, so the aggregate's invariants
+  (escalating a resolved incident, acknowledging twice) are unreachable from the service. They are pinned in
+  `incident.spec.ts` instead of left to rot.
+- **Every idempotent path is exercised twice.** Timers and queues deliver at least once; a handler that is not
+  idempotent is a production bug, so replays are tested, not assumed.
+- **Coverage is 100%** of statements and branches, but it is a floor, not the goal — the edge-case suite exists
+  because the five scenarios leave real questions open, not to move a number.
+
+---
+
+## Business rules
+
+| | |
+| --- | --- |
+| BR-01 | An alert for a healthy service creates an incident |
+| BR-02 | A service is unhealthy exactly while it has an open incident (derived) |
+| BR-03 | The first policy level is notified immediately |
+| BR-04 | Each level activation schedules a 15-minute acknowledgement timeout |
+| BR-05 | A valid acknowledgement stops all future escalation |
+| BR-06 | A healthy event resolves the open incident, acknowledged or not |
+| BR-07 | An alert for a service that already has an open incident triggers no new cycle |
+| BR-08 | A timeout at the last level notifies nobody and schedules nothing |
+| BR-09 | A timeout for an incident that has moved on is ignored |
+| BR-10 | Levels are escalated in their configured order |
+| BR-11 | Concurrent alerts produce exactly one notification cycle |
+
+---
+
+## Assumptions
+
+The exercise says to assume and move on where something is unspecified. These are the calls I made:
+
+- **A service has an escalation policy.** An alert for a service without one throws rather than being
+  swallowed — it is a configuration error, and silently dropping a page is worse than failing loudly.
+- **Acknowledgement identifies a target by id**, not by which channel the reply arrived on. Any target of any
+  level may acknowledge, not only one that was notified.
+- **A second acknowledgement is a no-op**, and the first acknowledger is kept.
+- **`alertId` identifies a notification cycle.** An incident is looked up by it, so alerts are not reused
+  across cycles.
+- **Escalation stops at the last level.** The exercise says "and so on…" without saying what follows the last
+  level; repeating it forever would page people indefinitely, so the incident simply stays open.
+- **Only the lost race is swallowed.** Any other persistence failure propagates so the caller can retry;
+  swallowing it would drop the page.
+- **Notification failures are the adapter's problem.** Retry and dead-lettering belong there, not in the
+  domain.
