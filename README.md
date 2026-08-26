@@ -36,9 +36,11 @@ npm run test:cov        # coverage report -> ./coverage   (100% statements and b
 npx jest -t "Use Case 3" # a single scenario by name
 npm run lint            # eslint, type-checked rules
 npx tsc --noEmit        # typecheck (strict)
+npm run demo            # narrated walkthrough of the same behaviour, printed
 ```
 
-There is nothing else to install and nothing to boot: `npm test` is the whole story.
+There is nothing else to install and nothing to boot: `npm test` is the whole story, and `npm run demo`
+([below](#watching-it-run)) is that story read aloud.
 
 | Suite | Tests | What it covers |
 | --- | ---: | --- |
@@ -46,6 +48,64 @@ There is nothing else to install and nothing to boot: `npm test` is the whole st
 | `pager.service.edge-cases.spec.ts` | 17 | Last-level escalation, stale and replayed timeouts, repeated events, concurrency, misconfiguration |
 | `incident.spec.ts` | 13 | The aggregate's state machine and its invariants |
 | `escalation-policy.spec.ts` | 6 | Level lookup on an out-of-order policy with gaps |
+
+---
+
+## Watching it run
+
+The tests assert; they do not narrate. `npm run demo` runs the same domain with console adapters behind
+`NotificationPort` and `TimerPort`, printing every notification, every timer and the resulting incident state
+against a simulated clock:
+
+```bash
+npm run demo
+```
+
+```text
+── Use case 1 — an alert reaches a healthy service
+[10:00] alert-1 "database connection failed" arrives for checkout-api
+        notify → EMAIL dev-oncall@acme.io — "database connection failed"
+        timer  → fires in 15m, tagged level 1 v1
+        incident 114620b5 status=ACTIVE level=1 v1
+        checkout-api is UNHEALTHY
+
+── Use case 2 — nobody acknowledges, the timeout escalates
+[10:15] the level-1 timeout fires
+        notify → SMS   +5511900000001 — "database connection failed"
+        timer  → fires in 15m, tagged level 2 v2
+        incident 114620b5 status=ACTIVE level=2 v2
+        checkout-api is UNHEALTHY
+
+── Use case 3 — a target acknowledges, escalation stops
+[10:20] the team lead acknowledges alert-1
+        incident 114620b5 status=ACKNOWLEDGED level=2 v3 ack=team-lead
+        checkout-api is UNHEALTHY
+[10:35] the level-2 timeout fires anyway (tagged v2)
+        ignored: the incident is ACKNOWLEDGED and has moved on a version — stale
+        incident 114620b5 status=ACKNOWLEDGED level=2 v3 ack=team-lead
+        checkout-api is UNHEALTHY
+```
+
+It walks the five scenarios and then the two that are easiest to argue about and hardest to picture: a timeout
+at the last level, which notifies nobody and schedules nothing, and two alerts racing for the same service,
+which really are dispatched concurrently and really do collide on the uniqueness constraint —
+
+```text
+── Edge case — two alerts racing for the same service
+[11:42] alert-4 and alert-5 arrive at the same instant
+        notify → EMAIL dev-oncall@acme.io — "node 1 down"
+        timer  → fires in 15m, tagged level 1 v1
+        both saw no open incident and both tried to insert; the unique index let
+        exactly one through, and the loser was swallowed on purpose
+        notifications sent by the race: 1
+        incident 8cc499b0 status=ACTIVE level=1 v1
+        checkout-api is UNHEALTHY
+```
+
+`src/demo.ts` is a reading aid, not a test: it asserts nothing and is excluded from coverage. The two console
+adapters in it are the only adapters in the repository, and they exist to show where a Twilio or an SQS one
+would attach — the domain is untouched by either. The policy it uses runs **1 → 2 → 4**, declared out of
+order, because levels are ordered by `order` and gaps are legal.
 
 ---
 
