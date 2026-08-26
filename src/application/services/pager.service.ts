@@ -1,7 +1,10 @@
 import { Alert } from '../../domain/entities/alert';
 import { AcknowledgementTimeout } from '../../domain/entities/acknowledgement-timeout';
 import { Incident } from '../../domain/entities/incident';
+import { PolicyLevel } from '../../domain/entities/policy-level';
 import { IncidentStatus } from '../../domain/enums/incident-status';
+import { DuplicateOpenIncidentError } from '../../domain/errors/duplicate-open-incident.error';
+import { ACKNOWLEDGEMENT_TIMEOUT_MS } from '../../domain/constants';
 
 import { EscalationPolicyRepository } from '../../domain/ports/escalation-policy-repository';
 import { IncidentRepository } from '../../domain/ports/incident-repository';
@@ -17,23 +20,17 @@ export class PagerService {
   ) {}
 
   async receiveAlert(alert: Alert): Promise<void> {
-    const activeIncident = await this.incidentRepository.findActiveByServiceId(
+    const openIncident = await this.incidentRepository.findOpenByServiceId(
       alert.serviceId,
     );
 
-    if (activeIncident) {
+    // The service is already unhealthy — acknowledged still counts, since someone is
+    // on it and only a healthy event closes the incident. No second cycle (BR-07).
+    if (openIncident) {
       return;
     }
 
-    const policy = await this.escalationPolicyRepository.findByServiceId(
-      alert.serviceId,
-    );
-
-    if (!policy) {
-      throw new Error(
-        `Escalation policy not found for service ${alert.serviceId}`,
-      );
-    }
+    const policy = await this.getPolicy(alert.serviceId);
 
     const firstLevel = policy.getLevel(1);
 
@@ -52,12 +49,101 @@ export class PagerService {
       IncidentStatus.ACTIVE,
     );
 
-    await this.incidentRepository.save(incident);
+    try {
+      await this.incidentRepository.save(incident);
+    } catch (error) {
+      // Another alert for this service won the race and opened the incident first.
+      // Losing the insert is the expected outcome, not a failure: the winner has
+      // already started the one notification cycle this service gets (BR-11).
+      if (error instanceof DuplicateOpenIncidentError) {
+        return;
+      }
 
-    for (const target of firstLevel.targets) {
-      await this.notificationPort.send(target, alert.message);
+      throw error;
     }
 
+    await this.notifyLevel(firstLevel, incident);
+    await this.scheduleAcknowledgementTimeout(incident);
+  }
+
+  async acknowledgementTimeout(timeout: AcknowledgementTimeout): Promise<void> {
+    const incident = await this.incidentRepository.findById(timeout.incidentId);
+
+    // The incident was acknowledged, resolved or already escalated: the timer
+    // still fired, but this timeout no longer describes the current state (BR-09).
+    if (!incident || !incident.matchesTimeout(timeout)) {
+      return;
+    }
+
+    const policy = await this.getPolicy(incident.serviceId);
+
+    const nextLevel = policy.getNextLevel(incident.currentLevel);
+
+    // Last level reached: nobody else to notify, nothing else to schedule (BR-08).
+    if (!nextLevel) {
+      return;
+    }
+
+    incident.escalateTo(nextLevel.order);
+
+    await this.incidentRepository.save(incident);
+
+    await this.notifyLevel(nextLevel, incident);
+    await this.scheduleAcknowledgementTimeout(incident);
+  }
+
+  async serviceHealthy(serviceId: string): Promise<void> {
+    const incident =
+      await this.incidentRepository.findOpenByServiceId(serviceId);
+
+    // Nothing open to close: either the service was never unhealthy, or this is a
+    // duplicate delivery of a healthy event we already processed.
+    if (!incident) {
+      return;
+    }
+
+    incident.resolve();
+
+    await this.incidentRepository.save(incident);
+  }
+
+  async acknowledgeAlert(alertId: string, targetId: string): Promise<void> {
+    const incident = await this.incidentRepository.findByAlertId(alertId);
+
+    // An acknowledgement that arrives after the incident was resolved, or a second
+    // acknowledgement for the same incident, changes nothing.
+    if (!incident || !incident.isActive()) {
+      return;
+    }
+
+    incident.acknowledge(targetId);
+
+    await this.incidentRepository.save(incident);
+  }
+
+  private async getPolicy(serviceId: string) {
+    const policy =
+      await this.escalationPolicyRepository.findByServiceId(serviceId);
+
+    if (!policy) {
+      throw new Error(`Escalation policy not found for service ${serviceId}`);
+    }
+
+    return policy;
+  }
+
+  private async notifyLevel(
+    level: PolicyLevel,
+    incident: Incident,
+  ): Promise<void> {
+    for (const target of level.targets) {
+      await this.notificationPort.send(target, incident.message);
+    }
+  }
+
+  private async scheduleAcknowledgementTimeout(
+    incident: Incident,
+  ): Promise<void> {
     const timeout = new AcknowledgementTimeout(
       incident.id,
       incident.alertId,
@@ -65,18 +151,6 @@ export class PagerService {
       incident.version,
     );
 
-    await this.timerPort.schedule(timeout, 15 * 60 * 1000);
-  }
-
-  async acknowledgementTimeout(timeout: AcknowledgementTimeout): Promise<void> {
-    // TODO: implement this
-  }
-
-  async serviceHealthy(serviceId: string): Promise<void> {
-    // TODO: implement this
-  }
-
-  async acknowledgeAlert(alertId: string, target: string): Promise<void> {
-    // TODO: implement this
+    await this.timerPort.schedule(timeout, ACKNOWLEDGEMENT_TIMEOUT_MS);
   }
 }

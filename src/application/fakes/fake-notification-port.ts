@@ -9,10 +9,12 @@ export interface SentNotification {
 export class FakeNotificationPort implements NotificationPort {
   public readonly notifications: SentNotification[] = [];
 
-  async send(target: Target, message: string): Promise<void> {
+  send(target: Target, message: string): Promise<void> {
     this.notifications.push({
       target,
       message,
     });
+
+    return Promise.resolve();
   }
 }

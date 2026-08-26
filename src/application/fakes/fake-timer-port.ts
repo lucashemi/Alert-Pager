@@ -9,13 +9,12 @@ export interface ScheduledTimer {
 export class FakeTimerPort implements TimerPort {
   public readonly timers: ScheduledTimer[] = [];
 
-  async schedule(
-    timeout: AcknowledgementTimeout,
-    delayMs: number,
-  ): Promise<void> {
+  schedule(timeout: AcknowledgementTimeout, delayMs: number): Promise<void> {
     this.timers.push({
       timeout,
       delayMs,
     });
+
+    return Promise.resolve();
   }
 }

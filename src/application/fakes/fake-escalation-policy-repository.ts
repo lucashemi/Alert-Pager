@@ -8,11 +8,11 @@ export class FakeEscalationPolicyRepository implements EscalationPolicyRepositor
     this.policy = policy;
   }
 
-  async findByServiceId(serviceId: string): Promise<EscalationPolicy | null> {
+  findByServiceId(serviceId: string): Promise<EscalationPolicy | null> {
     if (!this.policy || this.policy.serviceId !== serviceId) {
-      return null;
+      return Promise.resolve(null);
     }
 
-    return this.policy;
+    return Promise.resolve(this.policy);
   }
 }
